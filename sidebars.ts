@@ -108,6 +108,7 @@ const sidebars: SidebarsConfig = {
     'qr-payments/reconciliation',
     'qr-payments/balance-inquiry',
     'qr-payments/account-transactions',
+    'qr-payments/account-transaction-commissions',
     {
       type: 'html',
       value: '<hr style="border-top: 1px solid var(--ifm-toc-border-color); margin: 15px 0; opacity: 0.5;" />',

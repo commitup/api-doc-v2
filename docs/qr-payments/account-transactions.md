@@ -26,8 +26,8 @@ Each completed QR transaction produces corresponding account transaction entries
 
 | QR Outcome | Account Transaction(s) |
 |---|---|
-| `PAYMENT` → `COMPLETED` | `CARD_SALE` (debit — funds leave the wallet) + commission entry (after settlement) |
-| `REFUND` → `COMPLETED` | `CARD_REFUND` or `CARD_CANCEL` (credit — funds return to the wallet) + commission entry (after settlement) |
+| `PAYMENT` → `COMPLETED` | `CARD_SALE` (debit — funds leave the wallet) + aggregated into a commission entry (after settlement) |
+| `REFUND` → `COMPLETED` | `CARD_REFUND` or `CARD_CANCEL` (credit — funds return to the wallet) + aggregated into a commission entry (after settlement) |
 
 - Whether a refund produces `CARD_REFUND` or `CARD_CANCEL` depends on the BKM transaction type (cancellation vs. refund) and the refund source (e.g., late reversals produce `CARD_CANCEL`).
 
@@ -39,12 +39,14 @@ This endpoint also returns non-QR wallet movements such as `BANK_ACCOUNT_TOPUP`,
 
 - **`walletTransactionId`** — Unique identifier for each account transaction record. No two records share the same `walletTransactionId`.
 
-### Commission Linking
+### Commission Aggregation & Breakdown
 
-Commission entries are generated **one-to-one** with completed QR transactions:
+Commission entries (`CREDIT_COMMISSION` and `DEBIT_COMMISSION`) are **aggregated per settlement run**:
 
-- Each completed QR transaction (`CARD_SALE`, `CARD_REFUND`, `CARD_CANCEL`) produces one commission entry (`CREDIT_COMMISSION` or `DEBIT_COMMISSION`) with the **same `transactionId`**.
-- Commission entries are **not** consolidated — there is no daily or merchant-level aggregation.
+- Rather than booking one commission entry per QR transaction, the settlement scheduler groups all newly settled QR transactions by commission direction (`CREDIT_COMMISSION` and `DEBIT_COMMISSION` separately, without netting) and books **at most one aggregate `CREDIT_COMMISSION` and one aggregate `DEBIT_COMMISSION`** per run.
+- Each aggregate commission entry receives its own unique `transactionId` (referred to as `commissionTransactionId` in the breakdown endpoint) and its `amount` equals the sum of the per-transaction commissions in that batch.
+- Because an aggregate commission entry covers multiple QR transactions, `tenantReferenceId` and `tenantUserId` are `null` on the commission row itself.
+- To inspect the individual QR transactions that contributed to an aggregate commission entry — or to look up which aggregate commission entry a specific QR transaction belongs to — use the [Account Transaction Commissions](./account-transaction-commissions) (`GET /wallet/qrcode/account/transactions/commissions`) endpoint.
 - Timing is asynchronous: commission entries are produced by the card scheme settlement process and may not appear exactly T+1.
 
 ---
@@ -97,7 +99,7 @@ All fields within the transaction record object are returned as **strings**.
 | Field | Type | Presence | Length | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `walletTransactionId` | String | Always | 36 | Unique identifier for this account transaction record (UUID v4). |
-| `transactionId` | String | Always | 11 | Transaction identifier (11-digit numeric). Same as `transactionId` in the [Payment Object](./payment-object) for QR-related types. Unique within a `transactionType`; commission entries share the same `transactionId` as their originating transaction. See [Identifier Semantics](#identifier-semantics). |
+| `transactionId` | String | Always | 11 | Transaction identifier (11-digit numeric). Same as `transactionId` in the [Payment Object](./payment-object) for `CARD_SALE`, `CARD_REFUND`, and `CARD_CANCEL`. For `CREDIT_COMMISSION` and `DEBIT_COMMISSION`, this is the aggregate `commissionTransactionId`, which can be passed to [Account Transaction Commissions](./account-transaction-commissions) to retrieve the contributing QR transactions. |
 | `sequenceNumber` | Long | Always | - | Globally unique, monotonically increasing sequence number. Results are sorted by this field (ascending). Use for gap detection and ordering. |
 | `tenantReferenceId` | String | Conditional | 100 | Partner's unique reference ID. Present for API-initiated transactions where the partner provided a reference. |
 | `tenantUserId` | String | Conditional | 50 | The tenant's user identifier. Present for API-initiated transactions (QR payment). |
@@ -125,8 +127,8 @@ All fields within the transaction record object are returned as **strings**.
 | `CARD_CANCEL` | `C` | QR payment cancellation or refund (BKM cancel type / late reversal) — funds returned to the wallet. |
 | `CARD_REFUND` | `C` | QR refund completed (BKM refund type) — funds returned to the wallet. |
 | `CARD_REFUND_CANCEL` | `D` | QR refund cancellation — refund reversed, funds debited again. |
-| `CREDIT_COMMISSION` | `C` | Commission credited (added) to the wallet. Linked to a completed QR transaction via the same `transactionId`. Generated asynchronously by settlement. |
-| `DEBIT_COMMISSION` | `D` | Commission debited (deducted) from the wallet. Linked to a completed QR transaction via the same `transactionId`. Generated asynchronously by settlement. |
+| `CREDIT_COMMISSION` | `C` | Aggregate commission credited (added) to the wallet. Generated asynchronously by settlement. Query [Account Transaction Commissions](./account-transaction-commissions) with `commissionTransactionId=<transactionId>` for the per-QR breakdown. |
+| `DEBIT_COMMISSION` | `D` | Aggregate commission debited (deducted) from the wallet. Generated asynchronously by settlement. Query [Account Transaction Commissions](./account-transaction-commissions) with `commissionTransactionId=<transactionId>` for the per-QR breakdown. |
 
 **Wallet-level types** — not related to QR transactions:
 
@@ -270,19 +272,19 @@ All fields within the transaction record object are returned as **strings**.
     },
     {
       "walletTransactionId": "a1b2c3d4-e5f6-4a7b-8c9d-000000000007",
-      "transactionId": "47002323201",
+      "transactionId": "47002399901",
       "sequenceNumber": 5102,
       "tenantReferenceId": null,
       "tenantUserId": null,
       "transactionType": "CREDIT_COMMISSION",
       "transactionDate": "2025-07-15T08:00:00Z",
-      "amount": "1.68",
+      "amount": "9.99",
       "currency": "TRY",
       "feeAmount": "0.00",
       "feeCurrency": "TRY",
-      "totalAmount": "1.68",
-      "totalBalance": "9586.18",
-      "cashBalance": "9586.18",
+      "totalAmount": "9.99",
+      "totalBalance": "9594.49",
+      "cashBalance": "9594.49",
       "debtCredit": "C",
       "merchantName": null,
       "cardId": null,
@@ -290,80 +292,20 @@ All fields within the transaction record object are returned as **strings**.
     },
     {
       "walletTransactionId": "a1b2c3d4-e5f6-4a7b-8c9d-000000000008",
-      "transactionId": "47002323205",
+      "transactionId": "47002399902",
       "sequenceNumber": 5103,
       "tenantReferenceId": null,
       "tenantUserId": null,
-      "transactionType": "CREDIT_COMMISSION",
-      "transactionDate": "2025-07-15T08:00:01Z",
-      "amount": "5.00",
-      "currency": "TRY",
-      "feeAmount": "0.00",
-      "feeCurrency": "TRY",
-      "totalAmount": "5.00",
-      "totalBalance": "9591.18",
-      "cashBalance": "9591.18",
-      "debtCredit": "C",
-      "merchantName": null,
-      "cardId": null,
-      "reason": null
-    },
-    {
-      "walletTransactionId": "a1b2c3d4-e5f6-4a7b-8c9d-000000000009",
-      "transactionId": "47002323210",
-      "sequenceNumber": 5104,
-      "tenantReferenceId": null,
-      "tenantUserId": null,
-      "transactionType": "CREDIT_COMMISSION",
-      "transactionDate": "2025-07-15T08:00:02Z",
-      "amount": "2.41",
-      "currency": "TRY",
-      "feeAmount": "0.00",
-      "feeCurrency": "TRY",
-      "totalAmount": "2.41",
-      "totalBalance": "9593.59",
-      "cashBalance": "9593.59",
-      "debtCredit": "C",
-      "merchantName": null,
-      "cardId": null,
-      "reason": null
-    },
-    {
-      "walletTransactionId": "a1b2c3d4-e5f6-4a7b-8c9d-000000000010",
-      "transactionId": "47002323302",
-      "sequenceNumber": 5107,
-      "tenantReferenceId": null,
-      "tenantUserId": null,
       "transactionType": "DEBIT_COMMISSION",
-      "transactionDate": "2025-07-15T08:00:03Z",
+      "transactionDate": "2025-07-15T08:00:01Z",
       "amount": "1.68",
       "currency": "TRY",
       "feeAmount": "0.00",
       "feeCurrency": "TRY",
       "totalAmount": "1.68",
-      "totalBalance": "9591.91",
-      "cashBalance": "9591.91",
-      "debtCredit": "D",
-      "merchantName": null,
-      "cardId": null,
-      "reason": null
-    },
-    {
-      "walletTransactionId": "a1b2c3d4-e5f6-4a7b-8c9d-000000000011",
-      "transactionId": "47002323215",
-      "sequenceNumber": 5112,
-      "tenantReferenceId": null,
-      "tenantUserId": null,
-      "transactionType": "CREDIT_COMMISSION",
-      "transactionDate": "2025-07-15T08:00:04Z",
-      "amount": "0.90",
-      "currency": "TRY",
-      "feeAmount": "0.00",
-      "feeCurrency": "TRY",
-      "totalAmount": "0.90",
       "totalBalance": "9592.81",
       "cashBalance": "9592.81",
-      "debtCredit": "C",
+      "debtCredit": "D",
       "merchantName": null,
       "cardId": null,
       "reason": null
@@ -372,7 +314,7 @@ All fields within the transaction record object are returned as **strings**.
   "pagination": {
     "page": 0,
     "pageSize": 100,
-    "totalItems": 11,
+    "totalItems": 8,
     "totalPages": 1,
     "hasNext": false,
     "hasPrevious": false
